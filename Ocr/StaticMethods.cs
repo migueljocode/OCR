@@ -87,7 +87,19 @@ internal sealed record RunOptions(
     DirectoryFileSelection DirectoryFiles,
     SortBy SortBy,
     RenderSize RenderSize,
-    bool Interactive);
+    bool Interactive)
+{
+    /// <summary>Lists the key run choices as markup rows for the session card.</summary>
+    internal IEnumerable<(string Key, string Value)> Summary()
+    {
+        yield return ("Input", $"{Markup.Escape(InputPath)} [grey]({Kind.ToString().ToLowerInvariant()})[/]");
+        yield return ("Output", Markup.Escape(OutputDir));
+        if (OcrPipeline.RequiresOcr(this))
+            yield return ("Language", Language);
+        if (Kind != InputKind.Image)
+            yield return ("Layout", OutputMode.ToString());
+    }
+}
 
 /// <summary>Runs the application while converting unhandled exceptions into CLI errors.</summary>
 internal static class AppRunner
@@ -97,16 +109,33 @@ internal static class AppRunner
     /// <returns>Zero when the action completes; one when it throws.</returns>
     internal static int Execute(Action action)
     {
-        try
+        string? error = null;
+
+        void Run()
         {
-            action();
-            return 0;
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                error = $"\n✗ Error: {ex.InnerException?.Message ?? ex.Message}";
+                ConsoleHelper.WriteError(error);
+            }
+
+            if (Screen.Active)
+                Screen.WaitForKey(error is null ? ConsoleHelper.HelpShown ? "Help" : "Done" : "Error",
+                    ConsoleHelper.HelpShown);
         }
-        catch (Exception ex)
-        {
-            ConsoleHelper.WriteError($"\n✗ Error: {ex.InnerException?.Message ?? ex.Message}");
-            return 1;
-        }
+
+        if (Screen.Available)
+            Screen.Run(Run);
+        else
+            Run();
+
+        if (error is not null && Screen.Available)
+            ConsoleHelper.WriteError(error);
+        return error is null ? 0 : 1;
     }
 }
 
@@ -115,6 +144,16 @@ internal static class ConsoleHelper
 {
     /// <summary>Tracks whether the current run has displayed an interactive question.</summary>
     private static bool _wasPrompted;
+
+    /// <summary>Gets whether command-line help is currently being displayed.</summary>
+    internal static bool HelpShown { get; set; }
+
+    /// <summary>Palette colors shared by every console message.</summary>
+    internal const string Ember = "#FB923C", Gold = "#FDE047", Lime = "#A3E635", Rose = "#FB7185", Peach = "#FDBA74";
+
+    /// <summary>Console that writes styled text to standard error.</summary>
+    private static readonly IAnsiConsole ErrorConsole =
+        AnsiConsole.Create(new AnsiConsoleSettings { Out = new AnsiConsoleOutput(Console.Error) });
 
     /// <summary>Gets whether this run has asked the user any questions.</summary>
     internal static bool WasPrompted => _wasPrompted;
@@ -150,37 +189,40 @@ internal static class ConsoleHelper
         WriteColored(message, ConsoleColor.Red, line: true, error: true);
     }
 
-    /// <summary>Writes to standard output or error with optional terminal coloring.</summary>
+    /// <summary>Writes to standard output or error using the Ember palette.</summary>
     /// <param name="message">Text to display.</param>
-    /// <param name="color">Foreground color used when terminal colors are enabled.</param>
+    /// <param name="color">Semantic color mapped to the palette.</param>
     /// <param name="line">Whether to append a line break.</param>
     /// <param name="error">Whether to write to standard error.</param>
     private static void WriteColored(string message, ConsoleColor color, bool line, bool error = false)
     {
-        TextWriter writer = error ? Console.Error : Console.Out;
-        if (!UseColor)
+        string markup = $"[{Palette(color)}]{Markup.Escape(message)}[/]";
+        if (Screen.Active)
         {
-            if (line)
-                writer.WriteLine(message);
-            else
-                writer.Write(message);
+            Screen.Add(new Markup(markup));
             return;
         }
 
-        ConsoleColor previous = Console.ForegroundColor;
-        try
-        {
-            Console.ForegroundColor = color;
-            if (line)
-                writer.WriteLine(message);
-            else
-                writer.Write(message);
-        }
-        finally
-        {
-            Console.ForegroundColor = previous;
-        }
+        IAnsiConsole console = error ? ErrorConsole : AnsiConsole.Console;
+        if (line)
+            console.MarkupLine(markup);
+        else
+            console.Markup(markup);
     }
+
+    /// <summary>Maps a semantic console color to a palette color.</summary>
+    /// <param name="color">Semantic color.</param>
+    /// <returns>A Spectre color expression.</returns>
+    private static string Palette(ConsoleColor color) => color switch
+    {
+        ConsoleColor.Cyan => Ember,
+        ConsoleColor.Yellow => Gold,
+        ConsoleColor.Green => Lime,
+        ConsoleColor.Red => Rose,
+        ConsoleColor.DarkCyan => Peach,
+        ConsoleColor.DarkGray => "grey",
+        _ => "white"
+    };
 
     /// <summary>Clears an attached terminal before a fully specified, non-interactive run.</summary>
     internal static void ClearForProcessingIfUnprompted()
@@ -190,7 +232,11 @@ internal static class ConsoleHelper
             !Console.IsInputRedirected &&
             Environment.GetEnvironmentVariable("TERM") != "dumb")
         {
-            Console.Clear();
+            if (Screen.Active)
+                Screen.Clear();
+            else
+                Console.Clear();
+            Banner();
         }
     }
 
@@ -202,6 +248,9 @@ internal static class ConsoleHelper
     {
         _wasPrompted = true;
         string suffix = defaultValue is null ? ": " : $" [{defaultValue}]: ";
+        if (Screen.Active)
+            return AskInScreen(prompt, suffix, defaultValue);
+
         Write($"\n  {prompt}{suffix}", ConsoleColor.Cyan);
         string? value = Console.ReadLine()?.Trim();
 
@@ -212,6 +261,43 @@ internal static class ConsoleHelper
             throw new ArgumentException($"'{prompt}' cannot be empty.");
         }
 
+        return value;
+    }
+
+    /// <summary>Reads a line inside the full-screen view, redrawing it centered on every change.</summary>
+    private static string AskInScreen(string prompt, string suffix, string? defaultValue)
+    {
+        string typed = "";
+        IRenderable View(string text, bool cursor) => new Rows(
+            new Text(""),
+            new Markup($"[{Ember}]{Markup.Escape(prompt + suffix)}[/]{Markup.Escape(text)}{(cursor ? $"[{Gold}]▌[/]" : "")}"));
+
+        Screen.Interact("Input", "Enter confirm · Esc clear · Ctrl+C quit", () => View(typed, true), key =>
+        {
+            switch (key.Key)
+            {
+                case ConsoleKey.Enter:
+                    return true;
+                case ConsoleKey.Backspace:
+                    typed = typed[..Math.Max(0, typed.Length - 1)];
+                    break;
+                case ConsoleKey.Escape:
+                    typed = "";
+                    break;
+                default:
+                    if (!char.IsControl(key.KeyChar))
+                        typed += key.KeyChar;
+                    break;
+            }
+
+            return false;
+        });
+
+        string value = typed.Trim();
+        if (value.Length == 0)
+            value = defaultValue ?? throw new ArgumentException($"'{prompt}' cannot be empty.");
+
+        Screen.Add(View(value, false));
         return value;
     }
 
@@ -247,6 +333,20 @@ internal static class ConsoleHelper
     internal static T AskChoice<T>(string title, (string Label, T Value)[] choices)
     {
         _wasPrompted = true;
+        if (Screen.Active)
+            return ChooseInScreen(title, choices);
+
+        if (!Console.IsInputRedirected && !Console.IsOutputRedirected)
+        {
+            int picked = AnsiConsole.Prompt(new SelectionPrompt<int>()
+                .Title($"\n  [bold {Ember}]{Markup.Escape(title)}[/]")
+                .HighlightStyle(new Style(Color.FromHex(Gold)))
+                .MoreChoicesText("[grey](↑/↓ to browse, Enter to select)[/]")
+                .UseConverter(n => Markup.Escape(choices[n].Label))
+                .AddChoices(Enumerable.Range(0, choices.Length)));
+            return choices[picked].Value;
+        }
+
         WriteLine($"\n  {title}", ConsoleColor.Cyan);
         for (int i = 0; i < choices.Length; i++)
             WriteLine($"    {i + 1}. {choices[i].Label}", ConsoleColor.Yellow);
@@ -260,13 +360,148 @@ internal static class ConsoleHelper
         return choices[index - 1].Value;
     }
 
+    /// <summary>Displays a choice menu inside the full-screen view and returns the selected value.</summary>
+    private static T ChooseInScreen<T>(string title, (string Label, T Value)[] choices)
+    {
+        int index = 0;
+
+        Rows Menu(bool final)
+        {
+            var rows = new List<IRenderable> { new Text(""), new Markup($"[bold {Ember}]{Markup.Escape(title)}[/]") };
+            if (final)
+                rows.Add(new Markup($"[{Lime}]✓[/] {Markup.Escape(choices[index].Label)}"));
+            else
+                rows.AddRange(choices.Select((c, i) => new Markup(
+                    i == index ? $"[{Gold}]❯ {Markup.Escape(c.Label)}[/]" : $"  {Markup.Escape(c.Label)}")));
+            return new Rows(rows);
+        }
+
+        Screen.Interact("Choose", "↑/↓ move · Enter select · 1-9 jump · Ctrl+C quit", () => Menu(false), key =>
+        {
+            int count = choices.Length;
+            switch (key.Key)
+            {
+                case ConsoleKey.UpArrow or ConsoleKey.K:
+                    index = (index + count - 1) % count;
+                    break;
+                case ConsoleKey.DownArrow or ConsoleKey.J:
+                    index = (index + 1) % count;
+                    break;
+                case ConsoleKey.Enter:
+                    return true;
+                default:
+                    if (key.KeyChar is >= '1' and <= '9' && key.KeyChar - '1' < count)
+                    {
+                        index = key.KeyChar - '1';
+                        return true;
+                    }
+                    break;
+            }
+
+            return false;
+        });
+
+        Screen.Add(Menu(true));
+        return choices[index].Value;
+    }
+
+    /// <summary>Writes a block into the full-screen view, or into the centered column of a normal terminal.</summary>
+    /// <param name="block">Renderable to display.</param>
+    internal static void Show(IRenderable block)
+    {
+        if (Screen.Active)
+            Screen.Add(block);
+        else
+            AnsiConsole.Write(Screen.Wrap(block));
+    }
+
+    /// <summary>Runs a blocking operation while showing a status message.</summary>
+    /// <typeparam name="T">Result type of the operation.</typeparam>
+    /// <param name="message">Message shown while the operation runs.</param>
+    /// <param name="work">Operation to run.</param>
+    /// <returns>The operation result.</returns>
+    internal static T Working<T>(string message, Func<T> work)
+    {
+        if (Screen.Active)
+            return Screen.Busy(message, work);
+
+        WriteLine($"  {message}", ConsoleColor.Yellow);
+        return work();
+    }
+
+    /// <summary>Shows the application banner when output is an attached terminal.</summary>
+    internal static void Banner()
+    {
+        if (Console.IsOutputRedirected)
+            return;
+
+        Show(new Text(""));
+        Show(UseColor && Screen.Width >= Logo.Width
+            ? new Rows(Logo.Render(), Align.Center(new Markup($"[{Lime}]◆[/] [grey]PDF · Image · Directory OCR[/]")))
+            : new Rule($"[bold {Ember}]OCR[/]  [grey]PDF · IMAGE · DIRECTORY[/]").RuleStyle("grey"));
+    }
+
+    /// <summary>Writes a titled panel with aligned key/value rows (values are markup).</summary>
+    /// <param name="title">Panel heading.</param>
+    /// <param name="rows">Keys and markup values to display.</param>
+    internal static void Card(string title, IEnumerable<(string Key, string Value)> rows)
+    {
+        var grid = new Grid().AddColumn(new GridColumn().NoWrap().PadRight(3)).AddColumn();
+        foreach (var (key, value) in rows)
+            grid.AddRow($"[{Ember}]{key}[/]", value);
+
+        Show(new Panel(grid) { Expand = true }
+            .Header($"[{Gold}] {title} [/]")
+            .Border(BoxBorder.Rounded)
+            .BorderColor(Color.FromHex(Ember)));
+    }
+
+    /// <summary>Runs work items in parallel while showing a single progress bar.</summary>
+    /// <param name="description">Progress label.</param>
+    /// <param name="count">Number of work items.</param>
+    /// <param name="work">Action invoked with each item index.</param>
+    internal static void RunParallel(string description, int count, Action<int> work)
+    {
+        if (Screen.Active)
+        {
+            Screen.Progress(description, count, work);
+            return;
+        }
+
+        var options = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount };
+        if (Console.IsOutputRedirected)
+        {
+            Parallel.For(0, count, options, work);
+            return;
+        }
+
+        AnsiConsole.Progress()
+            .AutoClear(false)
+            .Columns(
+                new SpinnerColumn { Style = Style.Parse(Ember) },
+                new TaskDescriptionColumn(),
+                new ProgressBarColumn { CompletedStyle = Style.Parse(Ember), FinishedStyle = Style.Parse(Lime) },
+                new PercentageColumn(),
+                new RemainingTimeColumn())
+            .Start(progress =>
+            {
+                var task = progress.AddTask($"[{Gold}]{Markup.Escape(description)}[/]", maxValue: count);
+                Parallel.For(0, count, options, i =>
+                {
+                    work(i);
+                    task.Increment(1);
+                });
+            });
+    }
+
     /// <summary>Displays successful completion and optionally waits for a key press.</summary>
     /// <param name="message">Completion message to display.</param>
     /// <param name="waitForKey">Whether to wait for input before exiting.</param>
     internal static void Done(string message, bool waitForKey)
     {
-        WriteLine($"\n✓ {message}", ConsoleColor.Green);
-        if (waitForKey)
+        Show(new Text(""));
+        Show(new Rule($"[bold {Lime}]✓ {Markup.Escape(message)}[/]").RuleStyle(Lime));
+        if (waitForKey && !Screen.Active)
         {
             Write("Press any key to exit...", ConsoleColor.DarkGray);
             Console.Read();
@@ -366,8 +601,11 @@ internal static class CliOptions
     internal static bool TryParse(string[] args, out RunOptions options)
     {
         ConsoleHelper.ResetPromptState();
+        ConsoleHelper.HelpShown = false;
+        ConsoleHelper.Banner();
         if (args.Any(a => a is "-h" or "--help" or "-?"))
         {
+            ConsoleHelper.HelpShown = true;
             PrintHelp();
             options = null!;
             return false;
@@ -740,52 +978,49 @@ internal static class CliOptions
     /// <summary>Prints command-line usage, supported options, and example invocations.</summary>
     private static void PrintHelp()
     {
-        Console.WriteLine("""
-            Ocr — PDF Text Extraction and Image OCR Tool
+        const string ember = ConsoleHelper.Ember;
 
-            Usage:
-              Ocr                              Run in interactive mode (prompts for options)
-              Ocr -i <path> [options]          Run with command-line arguments
-              Ocr -h | --help                  Show this help message
+        var commands = new Table().Border(TableBorder.Rounded).BorderColor(Color.Grey)
+            .AddColumn(new TableColumn("[bold]Command[/]").NoWrap())
+            .AddColumn("[bold]What it does[/]");
+        commands.AddRow($"[{ember}]Ocr[/]", "Run in interactive mode (prompts for options).");
+        commands.AddRow($"[{ember}]Ocr -i <path> [[options]][/]", "Run with command-line arguments.");
+        commands.AddRow($"[{ember}]Ocr -h | --help[/]", "Show this help.");
 
-            Options:
-              -i, --input <path>               Input PDF file, image file, or directory of PDFs/images
-              -o, --output <dir>               Output directory (default: <input_dir>/ocr_output)
-              -l, --lang, --language <lang>    OCR language: fas | eng | fas+eng (prompted if OCR is needed and omitted)
-              -m, --mode, --output-mode <mode> Output mode for PDF or directory:
-                                                 single  One combined .txt file for all selected input
-                                                 each    One .txt per PDF page, or per directory input file
-                                                 split   One .txt per PDF plus one combined .txt for directory images
-              --pdf-mode <mode>                PDF processing: extract (embedded text) | ocr (render pages and OCR)
-                                                 Prompted when a PDF is selected and this option is omitted
-              --files, --directory-files <selection>
-                                                 Directory inputs: both | pdf | images
-                                                 Prompted for folders containing both types
-              --render-size, --pdf-render-size <size>
-                                                 PDF OCR resolution: hd | fullhd | 4k
-                                                 Prompted for OCR-processed PDFs if omitted
-              -s, --sort, --sort-by <by>        Sort order for combined directory output:
-                                                 number  By number in filename (default)
-                                                 name    Alphabetically by filename
-                                                 date    By last modified time
-                                                 size    By file size
-                                                 Prompted for combined output if omitted
-              -h, --help                       Show this help
+        var options = new Table().Border(TableBorder.None).HideHeaders()
+            .AddColumn(new TableColumn("Option").NoWrap())
+            .AddColumn("Description");
+        options.AddRow($"[{ember}]-i, --input <path>[/]", "Input PDF, image, or directory of PDFs/images.");
+        options.AddRow($"[{ember}]-o, --output <dir>[/]", "Output directory (default: <input_dir>/ocr_output).");
+        options.AddRow($"[{ember}]-l, --lang <lang>[/]", "fas, eng, or fas+eng (prompted when OCR is needed).");
+        options.AddRow($"[{ember}]-m, --mode <mode>[/]", "single (combined) · each (per page/file) · split (PDF each, images combined).");
+        options.AddRow($"[{ember}]--pdf-mode <mode>[/]", "extract (embedded text) or ocr (render pages and OCR).");
+        options.AddRow($"[{ember}]--files <selection>[/]", "both, pdf, or images (directory inputs).");
+        options.AddRow($"[{ember}]--render-size <size>[/]", "hd, fullhd, or 4k for PDF OCR.");
+        options.AddRow($"[{ember}]-s, --sort <by>[/]", "number, name, date, or size (combined directory output).");
 
-            Supported Inputs:
-              • PDF (.pdf)
-              • Images (.png, .jpg, .jpeg, .bmp, .tif, .tiff, .webp, .gif)
-              • Directory containing supported PDFs and/or images
+        var examples = new Markup(
+            "[grey]Ocr[/] [white]-i document.pdf -o ./out -l fas+eng -m single[/]\n" +
+            "[grey]Ocr[/] [white]-i ./scans -o ./out -l fas+eng -m single -s number[/]\n" +
+            "[grey]Ocr[/] [white]-i ./mixed -o ./out --files pdf --pdf-mode extract[/]\n" +
+            "[grey]Ocr[/] [white]-i photo.jpg -o ./out -l eng[/]");
 
-            Examples:
-              Ocr -i document.pdf -o ./out -l fas+eng -m single
-              Ocr -i ./scans -o ./out -l fas+eng -m single -s number
-              Ocr -i ./mixed -o ./out --files pdf --pdf-mode extract
-              Ocr -i photo.jpg -o ./out -l eng
-
-            Fully specified mixed-directory command (does not prompt):
-              Ocr -i ./mixed -o ./out --files both --pdf-mode ocr -l fas+eng -m single -s number --render-size fullhd
-            """);
+        ConsoleHelper.Show(new Panel(new Rows(
+                new Markup("[bold]Text extraction and OCR, right in your terminal.[/]"),
+                new Markup("[grey]PDF (.pdf) · images (.png .jpg .jpeg .bmp .tif .tiff .webp .gif) · folders of both[/]"),
+                new Text(""),
+                commands,
+                new Text(""),
+                new Markup($"[{ConsoleHelper.Gold}]Options[/]"),
+                options,
+                new Text(""),
+                new Markup($"[{ConsoleHelper.Gold}]Examples[/]"),
+                examples))
+            .Header($"[{ConsoleHelper.Gold}] HELP [/]")
+            .Border(BoxBorder.Rounded)
+            .BorderColor(Color.FromHex(ember))
+            .Padding(1, 0)
+            .Expand());
     }
 
     /// <summary>Filters supported directory files according to the requested file-type selection.</summary>
@@ -890,17 +1125,17 @@ internal static class TesseractSetup
             }
 
             string url = $"{BaseUrl}{lang}.traineddata";
-            ConsoleHelper.Write($"  ↓ Downloading {lang}.traineddata … ", ConsoleColor.Yellow);
 
             try
             {
-                byte[] data = http.GetByteArrayAsync(url).GetAwaiter().GetResult();
+                byte[] data = ConsoleHelper.Working($"↓ Downloading {lang}.traineddata …",
+                    () => http.GetByteArrayAsync(url).GetAwaiter().GetResult());
                 File.WriteAllBytes(filePath, data);
-                ConsoleHelper.WriteLine($"OK ({data.Length:N0} bytes)", ConsoleColor.Green);
+                ConsoleHelper.WriteLine($"  ↓ {lang}.traineddata downloaded ({data.Length:N0} bytes)", ConsoleColor.Green);
             }
             catch (Exception ex)
             {
-                ConsoleHelper.WriteLine("FAILED", ConsoleColor.Red);
+                ConsoleHelper.WriteLine($"  ✗ {lang}.traineddata download failed", ConsoleColor.Red);
                 throw new InvalidOperationException(
                     $"Could not download {lang}.traineddata from {url}. " +
                     $"Error: {ex.Message}\nPlease download it manually to: {tessDataDir}");
@@ -1011,9 +1246,6 @@ internal static class PdfTextExtractor
 /// <summary>Renders PDF pages as temporary PNG images for OCR processing.</summary>
 internal static class PdfRenderer
 {
-    /// <summary>Synchronizes progress messages emitted by parallel page rendering.</summary>
-    private static readonly object _consoleLock = new();
-
     static PdfRenderer()
     {
         if (OperatingSystem.IsLinux())
@@ -1048,11 +1280,9 @@ internal static class PdfRenderer
             _ => throw new ArgumentOutOfRangeException(nameof(renderSize))
         };
 
-        ConsoleHelper.WriteLine($"Rendering {pageCount} PDF page(s)...", ConsoleColor.Cyan);
         string[] results = new string[pageCount];
 
-        var options = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount };
-        Parallel.For(0, pageCount, options, i =>
+        ConsoleHelper.RunParallel($"Rendering {pageCount} PDF page(s)", pageCount, i =>
         {
             using var stream    = File.OpenRead(pdfPath);
             using var converter = new PdfToImageConverter();
@@ -1075,8 +1305,6 @@ internal static class PdfRenderer
             imgStream.Dispose();
 
             results[i] = outPath;
-            lock (_consoleLock)
-                ConsoleHelper.WriteLine($"  • Rendered page {i + 1}/{pageCount}", ConsoleColor.DarkCyan);
         });
 
         return results;
@@ -1086,9 +1314,6 @@ internal static class PdfRenderer
 /// <summary>Runs Tesseract against one or more images and returns recognized text.</summary>
 internal static class OcrEngine
 {
-    /// <summary>Synchronizes status messages emitted by parallel image recognition.</summary>
-    private static readonly object _consoleLock = new();
-
     /// <summary>Recognizes text from multiple images concurrently, preserving input order in the result.</summary>
     /// <param name="imageFiles">Image paths to process.</param>
     /// <param name="tessDataDir">Directory containing the requested Tesseract language data.</param>
@@ -1096,25 +1321,14 @@ internal static class OcrEngine
     /// <returns>Recognized text for each image, at the matching index.</returns>
     internal static string[] RecognizeAll(string[] imageFiles, string tessDataDir, string language)
     {
-        ConsoleHelper.WriteLine($"Running OCR on {imageFiles.Length} image(s) [{language}]...", ConsoleColor.Cyan);
         string[] texts = new string[imageFiles.Length];
 
-        var options = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount };
-        Parallel.For(0, imageFiles.Length, options, i =>
-        {
-            string file = imageFiles[i];
-            string text = RecognizeFile(file, tessDataDir, language);
-            texts[i] = text;
+        ConsoleHelper.RunParallel($"OCR on {imageFiles.Length} image(s) [{language}]", imageFiles.Length,
+            i => texts[i] = RecognizeFile(imageFiles[i], tessDataDir, language));
 
-            string name = Path.GetFileName(file);
-            lock (_consoleLock)
-            {
-                if (string.IsNullOrWhiteSpace(text))
-                    ConsoleHelper.WriteLine($"  ⚠ No text in '{name}'", ConsoleColor.Yellow);
-                else
-                    ConsoleHelper.WriteLine($"  ✓ {name} → {text.Length:N0} chars", ConsoleColor.Green);
-            }
-        });
+        for (int n = 0; n < texts.Length; n++)
+            if (string.IsNullOrWhiteSpace(texts[n]))
+                ConsoleHelper.WriteLine($"  ⚠ No text in '{Path.GetFileName(imageFiles[n])}'", ConsoleColor.Yellow);
 
         return texts;
     }

@@ -4,4 +4,6 @@ global using System.Text;
 global using System.Text.RegularExpressions;
 global using Syncfusion.PdfToImageConverter;
 global using SkiaSharp;
+global using Spectre.Console;
 global using Ocr;
+global using Spectre.Console.Rendering;

@@ -2,11 +2,15 @@
 //  Ocr  —  Unified PDF / Image / Directory OCR Pipeline
 // ──────────────────────────────────────────────────────────────
 
+Console.OutputEncoding = Encoding.UTF8;
+
 return AppRunner.Execute(() =>
 {
     // 1. Read the input path and processing choices from CLI arguments or user prompts.
     if (!CliOptions.TryParse(args, out RunOptions options))
         return;
+
+    ConsoleHelper.Card("SESSION", options.Summary());
 
     // 2. Install the selected Tesseract language data only for workflows that use OCR.
     //    Direct extraction from a text-based PDF does not need the OCR engine.
