@@ -52,7 +52,7 @@ For one compressed Linux x64 Native AOT launcher (including its native libraries
 ./scripts/publish-linux-aot-single.sh
 ```
 
-This writes only `Ocr/publish/linux-x64-aot/Ocr.run`; it extracts its bundled files to a temporary directory when launched. Requires `tar`, `gzip`, and Tesseract for OCR.
+This writes only `Ocr/publish/linux-x64-aot/OCR`; it extracts its bundled files to a temporary directory when launched. Requires `tar`, `gzip`, and Tesseract for OCR.
 
 For command-line PDF processing, `--pdf-mode extract` reads embedded text directly, while `--pdf-mode ocr` renders pages for OCR. If relevant options are omitted, the CLI prompts for them: PDF processing method, mixed-directory file selection, OCR language, output layout, sorting, and render size. To bypass all questions, supply the relevant options, such as `--files both --pdf-mode ocr -l fas+eng -m single -s number --render-size fullhd` for a mixed directory. When every relevant decision is provided and the process is attached to a terminal, the screen is cleared before progress output. For mixed directories, `--files both|pdf|images` selects which files to process, and `-m split` writes one text file per PDF and one combined text file for images. Choose `--render-size hd`, `fullhd`, or `4k` for PDF OCR; page aspect ratios are preserved. For example:
 

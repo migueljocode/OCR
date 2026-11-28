@@ -1,3 +1,5 @@
+using System.ComponentModel;
+
 namespace Ocr;
 
 /// <summary>Hosts the app in the terminal's alternate screen with a pinned status bar, re-centering on resize.</summary>
@@ -9,6 +11,7 @@ internal static class Screen
     private static Func<(Markup Content, int Width)>? _progressView;
     private static IReadOnlyList<Segment[]>? _helpLines;
     private static Timer? _timer;
+    private static TerminalInputMode? _inputMode;
     private static (int W, int H) _size;
     private static bool _progressActive;
     private static int _helpOffset;
@@ -41,16 +44,25 @@ internal static class Screen
     {
         Active = true;
         Console.CancelKeyPress += (_, _) => Leave();
-        Ctl("\e[?1049h");
-        _timer = new Timer(_ => Tick(), null, 500, 500);
         try
         {
+            _inputMode = TerminalInputMode.DisableEcho();
+            Ctl("\e[?1049h");
+            _timer = new Timer(_ => Tick(), null, 500, 500);
             Paint();
             body();
         }
         finally
         {
-            Leave();
+            try
+            {
+                Leave();
+            }
+            finally
+            {
+                _inputMode?.Dispose();
+                _inputMode = null;
+            }
         }
     }
 
@@ -389,6 +401,90 @@ internal static class Screen
     }
 
     private static void Ctl(string code) => AnsiConsole.Write(new ControlCode(code));
+
+    private sealed class TerminalInputMode : IDisposable
+    {
+        private const uint EnableEchoInput = 0x0004;
+        private readonly string? _unixMode;
+        private readonly IntPtr _consoleHandle;
+        private readonly uint _windowsMode;
+
+        private TerminalInputMode(string unixMode)
+        {
+            _unixMode = unixMode;
+        }
+
+        private TerminalInputMode(IntPtr consoleHandle, uint windowsMode)
+        {
+            _consoleHandle = consoleHandle;
+            _windowsMode = windowsMode;
+        }
+
+        internal static TerminalInputMode DisableEcho()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                IntPtr handle = GetStdHandle(-10);
+                if (!GetConsoleMode(handle, out uint mode) ||
+                    !SetConsoleMode(handle, mode & ~EnableEchoInput))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+
+                return new TerminalInputMode(handle, mode);
+            }
+
+            string modeString = RunStty("-g").Trim();
+            if (modeString.Length == 0)
+                throw new IOException("Could not read the terminal input mode.");
+
+            RunStty("-echo");
+            return new TerminalInputMode(modeString);
+        }
+
+        public void Dispose()
+        {
+            if (_unixMode is not null)
+            {
+                RunStty(_unixMode);
+                return;
+            }
+
+            if (!SetConsoleMode(_consoleHandle, _windowsMode))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        private static string RunStty(params string[] arguments)
+        {
+            var startInfo = new ProcessStartInfo("stty")
+            {
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false
+            };
+            foreach (string argument in arguments)
+                startInfo.ArgumentList.Add(argument);
+
+            using Process process = Process.Start(startInfo)
+                ?? throw new IOException("Could not start stty to configure terminal input.");
+            string output = process.StandardOutput.ReadToEnd();
+            string error = process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            if (process.ExitCode != 0)
+                throw new IOException($"Could not configure terminal input: {error.Trim()}");
+
+            return output;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetStdHandle(int standardHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetConsoleMode(IntPtr consoleHandle, out uint mode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetConsoleMode(IntPtr consoleHandle, uint mode);
+    }
 
     private sealed class HelpViewport(IReadOnlyList<Segment[]> lines, int offset, int height, int width) : IRenderable
     {

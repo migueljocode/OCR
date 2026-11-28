@@ -16,7 +16,7 @@ dotnet publish "$repo_root/Ocr/Ocr.csproj" \
 tar -cf "$staging_dir/payload.tar" -C "$output_dir" Ocr libSkiaSharp.so libpdfium.so
 gzip -9 -c "$staging_dir/payload.tar" > "$staging_dir/payload.tar.gz"
 
-cat > "$output_dir/Ocr.run" <<'LAUNCHER'
+cat > "$output_dir/OCR" <<'LAUNCHER'
 #!/bin/sh
 set -eu
 
@@ -41,15 +41,16 @@ exit "$status"
 __OCR_AOT_ARCHIVE_BELOW__
 LAUNCHER
 
-cat "$staging_dir/payload.tar.gz" >> "$output_dir/Ocr.run"
-chmod +x "$output_dir/Ocr.run"
+cat "$staging_dir/payload.tar.gz" >> "$output_dir/OCR"
+chmod +x "$output_dir/OCR"
 rm "$output_dir/Ocr" "$output_dir/libSkiaSharp.so" "$output_dir/libpdfium.so"
+rm -f "$output_dir/Ocr.run"
 
-unexpected=$(find "$output_dir" -maxdepth 1 -type f ! -name Ocr.run -print -quit)
+unexpected=$(find "$output_dir" -maxdepth 1 -type f ! -name OCR -print -quit)
 if [ -n "$unexpected" ]; then
     echo "Unexpected publish output remains: $unexpected" >&2
     exit 1
 fi
 
-printf 'Single-file Native AOT publish: %s\n' "$output_dir/Ocr.run"
-du -h "$output_dir/Ocr.run"
+printf 'Single-file Native AOT publish: %s\n' "$output_dir/OCR"
+du -h "$output_dir/OCR"

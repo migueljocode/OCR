@@ -21,7 +21,11 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        rid: [linux-x64, win-x64]
+        include:
+          - rid: linux-x64
+            publish_dir: linux-x64-aot
+          - rid: win-x64
+            publish_dir: win-x64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,11 +33,16 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - run: dotnet publish Ocr -c Release -r ${{ matrix.rid }}
+      - name: Publish Linux Native AOT executable
+        if: matrix.rid == 'linux-x64'
+        run: ./scripts/publish-linux-aot-single.sh
+      - name: Publish Windows executable
+        if: matrix.rid == 'win-x64'
+        run: dotnet publish Ocr -c Release -r ${{ matrix.rid }}
       - uses: actions/upload-artifact@v4
         with:
           name: ocr-${{ matrix.rid }}
-          path: Ocr/publish/${{ matrix.rid }}/*
+          path: Ocr/publish/${{ matrix.publish_dir }}/*
           if-no-files-found: error
 
   upload:
