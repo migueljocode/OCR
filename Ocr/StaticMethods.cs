@@ -224,11 +224,10 @@ internal static class ConsoleHelper
         _ => "white"
     };
 
-    /// <summary>Clears an attached terminal before a fully specified, non-interactive run.</summary>
-    internal static void ClearForProcessingIfUnprompted()
+    /// <summary>Clears an attached terminal and shows the banner once all options are known.</summary>
+    internal static void ClearForProcessing()
     {
-        if (!_wasPrompted &&
-            !Console.IsOutputRedirected &&
+        if (!Console.IsOutputRedirected &&
             !Console.IsInputRedirected &&
             Environment.GetEnvironmentVariable("TERM") != "dumb")
         {
@@ -437,8 +436,8 @@ internal static class ConsoleHelper
 
         Show(new Text(""));
         Show(UseColor && Screen.Width >= Logo.Width
-            ? new Rows(Logo.Render(), Align.Center(new Markup($"[{Lime}]◆[/] [grey]PDF · Image · Directory OCR[/]")))
-            : new Rule($"[bold {Ember}]OCR[/]  [grey]PDF · IMAGE · DIRECTORY[/]").RuleStyle("grey"));
+            ? new Rows(Logo.Render(), Align.Center(new Markup($"[{Lime}]◆[/] [grey]PDF · Image[/]")))
+            : new Rule($"[bold {Ember}]OCR[/]  [grey]PDF · IMAGE[/]").RuleStyle("grey"));
     }
 
     /// <summary>Writes a titled panel with aligned key/value rows (values are markup).</summary>
@@ -456,19 +455,31 @@ internal static class ConsoleHelper
             .BorderColor(Color.FromHex(Ember)));
     }
 
-    /// <summary>Runs work items in parallel while showing a single progress bar.</summary>
+    /// <summary>Runs work items while showing a single progress bar.</summary>
     /// <param name="description">Progress label.</param>
     /// <param name="count">Number of work items.</param>
     /// <param name="work">Action invoked with each item index.</param>
-    internal static void RunParallel(string description, int count, Action<int> work)
+    /// <param name="maxParallelism">Maximum concurrency; zero (default) uses all processors.</param>
+    internal static void RunParallel(string description, int count, Action<int> work, int maxParallelism = 0)
     {
         if (Screen.Active)
         {
-            Screen.Progress(description, count, work);
+            if (Screen.ProgressActive)
+            {
+                // Already inside a progress bar — run inline to avoid nested progress.
+                for (int i = 0; i < count; i++)
+                    work(i);
+                return;
+            }
+
+            Screen.Progress(description, count, work, maxParallelism);
             return;
         }
 
-        var options = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount };
+        var options = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = maxParallelism > 0 ? maxParallelism : Environment.ProcessorCount
+        };
         if (Console.IsOutputRedirected)
         {
             Parallel.For(0, count, options, work);
@@ -611,14 +622,8 @@ internal static class CliOptions
             return false;
         }
 
-        if (args.Length == 0)
-        {
-            options = PromptInteractive();
-            return true;
-        }
-
-        options = ParseArgs(args);
-        ConsoleHelper.ClearForProcessingIfUnprompted();
+        options = args.Length == 0 ? PromptInteractive() : ParseArgs(args);
+        ConsoleHelper.ClearForProcessing();
         return true;
     }
 
@@ -1111,7 +1116,6 @@ internal static class TesseractSetup
     internal static void EnsureTrainedData(params string[] languages)
     {
         string tessDataDir = GetTessDataPath();
-        ConsoleHelper.WriteLine($"Tessdata directory: {tessDataDir}", ConsoleColor.Cyan);
 
         using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
 
@@ -1119,10 +1123,7 @@ internal static class TesseractSetup
         {
             string filePath = Path.Combine(tessDataDir, $"{lang}.traineddata");
             if (File.Exists(filePath))
-            {
-                ConsoleHelper.WriteLine($"  ✓ {lang}.traineddata already present.", ConsoleColor.Green);
                 continue;
-            }
 
             string url = $"{BaseUrl}{lang}.traineddata";
 
@@ -1191,6 +1192,7 @@ internal static class PdfTextExtractor
         var psi = new ProcessStartInfo
         {
             FileName = "pdftotext",
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8,
@@ -1381,6 +1383,7 @@ internal static class OcrEngine
         var psi = new ProcessStartInfo
         {
             FileName = TesseractSetup.GetTesseractExecutable(),
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8,
@@ -1459,9 +1462,12 @@ internal static class OcrPipeline
     /// <param name="tessDataDir">Directory containing the required Tesseract language data.</param>
     private static void RunSingleImage(RunOptions opts, string tessDataDir)
     {
-        using var image = ImageProcessor.Load(opts.InputPath);
-        using var grayscaleImage = ImageProcessor.ConvertToGrayscale(image);
-        string text = OcrEngine.RecognizeImage(grayscaleImage, tessDataDir, opts.Language);
+        string text = ConsoleHelper.Working("Recognizing image text…", () =>
+        {
+            using var image = ImageProcessor.Load(opts.InputPath);
+            using var grayscaleImage = ImageProcessor.ConvertToGrayscale(image);
+            return OcrEngine.RecognizeImage(grayscaleImage, tessDataDir, opts.Language);
+        });
         ImageOutput.SaveText(opts, text);
     }
 
@@ -1472,7 +1478,8 @@ internal static class OcrPipeline
     {
         if (opts.PdfMode == PdfProcessingMode.TextExtraction)
         {
-            string[] pageTexts = PdfTextExtractor.ExtractPages(opts.InputPath);
+            string[] pageTexts = ConsoleHelper.Working("Extracting PDF text…",
+                () => PdfTextExtractor.ExtractPages(opts.InputPath));
             if (opts.OutputMode == OutputMode.SingleFile)
             {
                 string outFile = Path.Combine(opts.OutputDir,
@@ -1534,22 +1541,17 @@ internal static class OcrPipeline
         }
         else
         {
-            ConsoleHelper.WriteLine($"Found {files.Length} file(s) in directory...", ConsoleColor.Cyan);
             texts = new string[files.Length];
-            for (int i = 0; i < files.Length; i++)
+            ConsoleHelper.RunParallel($"Processing {files.Length} file(s)", files.Length, i =>
             {
                 string file = files[i];
                 if (CliOptions.IsPdf(file))
-                {
-                    ConsoleHelper.WriteLine($"Processing PDF: {Path.GetFileName(file)}", ConsoleColor.Cyan);
                     texts[i] = ProcessPdfAsCombinedText(file, opts, tessDataDir);
-                }
                 else
-                {
                     texts[i] = OcrEngine.RecognizeFile(file, tessDataDir, opts.Language);
-                    ConsoleHelper.WriteLine($"  ✓ {Path.GetFileName(file)} → {texts[i].Length:N0} chars", ConsoleColor.Green);
-                }
-            }
+
+                ConsoleHelper.WriteLine($"  ✓ {Path.GetFileName(file)} → {texts[i].Length:N0} chars", ConsoleColor.Green);
+            }, maxParallelism: 1);
         }
 
         if (opts.OutputMode == OutputMode.SingleFile)
@@ -1575,7 +1577,8 @@ internal static class OcrPipeline
     private static string ProcessPdfAsCombinedText(string pdfPath, RunOptions opts, string tessDataDir)
     {
         if (opts.PdfMode == PdfProcessingMode.TextExtraction)
-            return FormatPdfPages(PdfTextExtractor.ExtractPages(pdfPath));
+            return ConsoleHelper.Working("Extracting PDF text…",
+                () => FormatPdfPages(PdfTextExtractor.ExtractPages(pdfPath)));
 
         string tempDir = Path.Combine(Path.GetTempPath(), $"ocr_{Guid.NewGuid():N}");
         try
@@ -1661,7 +1664,7 @@ internal static class OcrPipeline
     private static void WritePdfCombined(string outFile, string[] pageTexts)
     {
         File.WriteAllText(outFile, FormatPdfPages(pageTexts), Encoding.UTF8);
-        ConsoleHelper.WriteLine($"PDF text saved to: {outFile}", ConsoleColor.Green);
+        ConsoleHelper.WriteLine($"  ✓ PDF text saved to: {outFile}", ConsoleColor.Green);
     }
 
     /// <summary>Writes each PDF page's text to its own page-numbered file.</summary>
@@ -1676,7 +1679,7 @@ internal static class OcrPipeline
             File.WriteAllText(outFile, pageTexts[i], Encoding.UTF8);
         }
 
-        ConsoleHelper.WriteLine($"Saved {pageTexts.Length} PDF page text file(s) to: {outputDir}", ConsoleColor.Green);
+        ConsoleHelper.WriteLine($"  ✓ Saved {pageTexts.Length} PDF page text file(s) to: {outputDir}", ConsoleColor.Green);
     }
 
     /// <summary>Writes one text file per PDF and one combined text file for all images.</summary>
@@ -1699,7 +1702,7 @@ internal static class OcrPipeline
                     outputDir,
                     Path.GetFileName(sourceFiles[i]) + ".txt");
                 File.WriteAllText(outFile, texts[i], Encoding.UTF8);
-                ConsoleHelper.WriteLine($"PDF text saved to: {outFile}", ConsoleColor.Green);
+                ConsoleHelper.WriteLine($"  ✓ PDF text saved to: {outFile}", ConsoleColor.Green);
             }
             else
             {
@@ -1722,7 +1725,7 @@ internal static class OcrPipeline
     private static void WriteCombined(string outFile, string[] sourceFiles, string[] texts)
     {
         File.WriteAllText(outFile, FormatCombined(sourceFiles, texts), Encoding.UTF8);
-        ConsoleHelper.WriteLine($"Combined output saved to: {outFile}", ConsoleColor.Green);
+        ConsoleHelper.WriteLine($"  ✓ Combined output saved to: {outFile}", ConsoleColor.Green);
     }
 
     /// <summary>Writes one text file for each source file.</summary>
@@ -1738,6 +1741,6 @@ internal static class OcrPipeline
             File.WriteAllText(outFile, texts[i], Encoding.UTF8);
         }
 
-        ConsoleHelper.WriteLine($"Saved {sourceFiles.Length} text file(s) to: {outputDir}", ConsoleColor.Green);
+        ConsoleHelper.WriteLine($"  ✓ Saved {sourceFiles.Length} text file(s) to: {outputDir}", ConsoleColor.Green);
     }
 }

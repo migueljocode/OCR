@@ -5,23 +5,33 @@ namespace Ocr;
 /// <summary>Hosts the app in the terminal's alternate screen with a pinned status bar, re-centering on resize.</summary>
 internal static class Screen
 {
+    private const string WorkingHint = "↑/↓ j/k scroll · PgUp/PgDn page · g/G top/end · Ctrl+C quit";
+    private const int BottomMargin = 2;
+
     private static readonly object Gate = new();
     private static readonly List<IRenderable> History = [];
     private static Func<IRenderable>? _view;
     private static Func<(Markup Content, int Width)>? _progressView;
-    private static IReadOnlyList<Segment[]>? _helpLines;
+    private static IReadOnlyList<Segment[]>? _renderedLines;
     private static Timer? _timer;
     private static TerminalInputMode? _inputMode;
     private static (int W, int H) _size;
     private static bool _progressActive;
-    private static int _helpOffset;
-    private static int _helpWidth;
+    private static bool _helpMode;
+    private static bool _dirtyLines = true;
+    private static bool _autoScroll = true;
+    private static int _readingInput;
+    private static int _scrollOffset;
+    private static int _renderedWidth;
+    private static int _tickCount;
+    private static long _lastProgressRefreshMs;
+    private static Stopwatch? _busyClock;
 
     /// <summary>Gets the state text shown at the left of the status bar.</summary>
     internal static string State { get; private set; } = "Working";
 
     /// <summary>Gets the key hints shown at the right of the status bar.</summary>
-    internal static string Hint { get; private set; } = "Ctrl+C quit";
+    internal static string Hint { get; private set; } = WorkingHint;
 
     /// <summary>Gets whether the full-screen view is currently shown.</summary>
     internal static bool Active { get; private set; }
@@ -48,21 +58,13 @@ internal static class Screen
         {
             _inputMode = TerminalInputMode.DisableEcho();
             Ctl("\e[?1049h");
-            _timer = new Timer(_ => Tick(), null, 500, 500);
+            _timer = new Timer(_ => Tick(), null, 50, 50);
             Paint();
             body();
         }
         finally
         {
-            try
-            {
-                Leave();
-            }
-            finally
-            {
-                _inputMode?.Dispose();
-                _inputMode = null;
-            }
+            Leave();
         }
     }
 
@@ -76,6 +78,8 @@ internal static class Screen
             Active = false;
             _timer?.Dispose();
             Ctl("\e[r\e[?25h\e[?1049l");
+            _inputMode?.Dispose();
+            _inputMode = null;
         }
     }
 
@@ -85,10 +89,8 @@ internal static class Screen
         lock (Gate)
         {
             History.Add(item);
-            if (_size == (Console.WindowWidth, Console.WindowHeight))
-                AnsiConsole.Write(Wrap(item));
-            else
-                Paint();
+            _dirtyLines = true;
+            Paint();
         }
     }
 
@@ -98,6 +100,9 @@ internal static class Screen
         lock (Gate)
         {
             History.Clear();
+            _scrollOffset = 0;
+            _autoScroll = true;
+            _dirtyLines = true;
             Paint();
         }
     }
@@ -105,14 +110,16 @@ internal static class Screen
     /// <summary>Shows a live view and feeds it key presses until the handler returns <see langword="true"/>.</summary>
     internal static void Interact(string state, string hint, Func<IRenderable> view, Func<ConsoleKeyInfo, bool> onKey)
     {
-        lock (Gate)
-        {
-            (State, Hint, _view) = (state, hint, view);
-            Paint();
-        }
-
+        Interlocked.Increment(ref _readingInput);
         try
         {
+            DrainInput();
+            lock (Gate)
+            {
+                (State, Hint, _view) = (state, hint, view);
+                Paint();
+            }
+
             bool done;
             do
             {
@@ -125,20 +132,26 @@ internal static class Screen
         }
         finally
         {
+            Interlocked.Decrement(ref _readingInput);
             lock (Gate)
             {
-                (State, Hint, _view) = ("Working", "Ctrl+C quit", null);
+                (State, Hint, _view) = ("Working", WorkingHint, null);
+                _autoScroll = true;
+                _dirtyLines = true;
                 Paint();
             }
         }
     }
 
-    /// <summary>Shows a message while a blocking operation runs.</summary>
+    /// <summary>Shows a message with a ticking elapsed timer while a blocking operation runs.</summary>
     internal static T Busy<T>(string message, Func<T> work)
     {
+        var clock = Stopwatch.StartNew();
         lock (Gate)
         {
-            _view = () => new Markup($"[{ConsoleHelper.Gold}]{Markup.Escape(message)}[/]");
+            _busyClock = clock;
+            _view = () => new Markup(
+                $"[{ConsoleHelper.Gold}]{Markup.Escape(message)}[/]  [grey]{clock.Elapsed:mm\\:ss}[/]");
             Paint();
         }
 
@@ -150,42 +163,71 @@ internal static class Screen
         {
             lock (Gate)
             {
+                _busyClock = null;
                 _view = null;
                 Paint();
             }
         }
     }
 
-    /// <summary>Runs work items in parallel while showing completion count and estimated remaining time.</summary>
-    internal static void Progress(string description, int count, Action<int> work)
+    /// <summary>Gets whether a progress bar is currently active.</summary>
+    internal static bool ProgressActive => _progressActive;
+
+    /// <summary>Runs work items while showing completion count and estimated remaining time.</summary>
+    internal static void Progress(string description, int count, Action<int> work, int maxParallelism = 0)
     {
-        var options = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount };
+        var options = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = maxParallelism > 0 ? maxParallelism : Environment.ProcessorCount
+        };
         int done = 0;
         var clock = Stopwatch.StartNew();
+        double smoothedEta = 0, etaStamp = 0;
+        int etaFinished = 0;
 
-        (Markup Content, int Width) View()
+        // Exponentially smoothed ETA that counts down between completions, so it does not jump up.
+        double EstimateRemaining(int finished, int total)
+        {
+            double now = clock.Elapsed.TotalSeconds;
+            if (finished > 0 && finished != etaFinished)
+            {
+                double raw = now * (total - finished) / finished;
+                double expected = Math.Max(0, smoothedEta - (now - etaStamp));
+                smoothedEta = finished == total ? 0 : etaFinished == 0 ? raw : 0.8 * expected + 0.2 * raw;
+                (etaFinished, etaStamp) = (finished, now);
+            }
+
+            return Math.Max(0, smoothedEta - (now - etaStamp));
+        }
+
+        (Markup Content, int Width) View(bool final = false)
         {
             int finished = Volatile.Read(ref done);
             string label = $"{description} ({finished}/{count})";
             double fraction = count == 0 ? 1 : (double)finished / count;
             string eta = finished == 0 ? "--:--" : FormatEta(
-                TimeSpan.FromSeconds(clock.Elapsed.TotalSeconds * (count - finished) / finished));
+                TimeSpan.FromSeconds(EstimateRemaining(finished, count)));
             string percent = $"{(int)(fraction * 100),3}%";
             string elapsed = $"{clock.Elapsed:mm\\:ss}";
-            string details = $"{percent} {elapsed} · ETA {eta}";
+            string tail = final ? $"completed in {elapsed}" : $"{elapsed} · ETA {eta}";
+            string tailColor = final ? ConsoleHelper.Lime : "grey";
+            string details = $"{percent} {tail}";
             int maxWidth = Math.Min(Width, Math.Max(1, Console.WindowWidth - 2));
             int bar = Math.Max(0, maxWidth - label.Length - details.Length - 2);
             int filled = (int)(bar * fraction);
+            string barColor = finished == count ? ConsoleHelper.Lime : ConsoleHelper.Ember;
             return (new Markup(
                 $"[{ConsoleHelper.Gold}]{Markup.Escape(label)}[/] " +
-                $"[{ConsoleHelper.Ember}]{new string('━', filled)}[/][grey]{new string('━', bar - filled)}[/] " +
-                $"[{ConsoleHelper.Lime}]{percent}[/] [grey]{elapsed} · ETA {eta}[/]"),
+                $"[{barColor}]{new string('━', filled)}[/][grey]{new string('━', bar - filled)}[/] " +
+                $"[{ConsoleHelper.Lime}]{percent}[/] [{tailColor}]{tail}[/]"),
                 label.Length + details.Length + 2 + bar);
         }
 
         lock (Gate)
         {
-            (_progressView, _progressActive) = (View, true);
+            _progressView = () => View();
+            _progressActive = true;
+            _lastProgressRefreshMs = 0;
             Paint();
         }
 
@@ -204,7 +246,12 @@ internal static class Screen
             {
                 (_progressView, _progressActive) = (null, false);
                 if (done == count)
-                    History.Add(View().Content);
+                {
+                    History.Add(new Text(""));
+                    History.Add(View(final: true).Content);
+                    History.Add(new Text(""));
+                    _dirtyLines = true;
+                }
                 Paint();
             }
         }
@@ -218,33 +265,48 @@ internal static class Screen
     /// <summary>Shows a closing hint and waits for any key.</summary>
     internal static void WaitForKey(string state, bool helpMode = false)
     {
-        while (Console.KeyAvailable)
-            Console.ReadKey(true);
-
-        lock (Gate)
+        Interlocked.Increment(ref _readingInput);
+        try
         {
-            _helpLines = helpMode ? RenderHistoryLines() : null;
-            _helpOffset = 0;
-            _helpWidth = Width;
-            (State, Hint, _view) = (state,
-                helpMode ? "↑/↓ or j/k scroll · PgUp/PgDn page · Esc/q exit · Ctrl+C quit" : "Press any key to exit",
-                null);
-            Paint();
+            DrainInput();
+
+            lock (Gate)
+            {
+                _helpMode = helpMode;
+                if (helpMode)
+                {
+                    _scrollOffset = 0;
+                    _autoScroll = false;
+                }
+                _dirtyLines = true;
+                (State, Hint, _view) = (state,
+                    helpMode ? "↑/↓ or j/k scroll · PgUp/PgDn page · Esc/q exit · Ctrl+C quit" : "Press any key to exit",
+                    null);
+                Paint();
+            }
+
+            if (!helpMode)
+            {
+                while (true)
+                {
+                    ConsoleKeyInfo key = Console.ReadKey(true);
+                    if (!TryScroll(key))
+                        return;
+                }
+            }
+
+            while (true)
+            {
+                ConsoleKeyInfo key = Console.ReadKey(true);
+                if (key.Key == ConsoleKey.Escape || key.KeyChar is 'q' or 'Q')
+                    return;
+
+                TryScroll(key);
+            }
         }
-
-        if (!helpMode)
+        finally
         {
-            Console.ReadKey(true);
-            return;
-        }
-
-        while (true)
-        {
-            ConsoleKeyInfo key = Console.ReadKey(true);
-            if (key.Key == ConsoleKey.Escape || key.KeyChar is 'q' or 'Q')
-                return;
-
-            ScrollHelp(key);
+            Interlocked.Decrement(ref _readingInput);
         }
     }
 
@@ -255,12 +317,52 @@ internal static class Screen
             if (!Active)
                 return;
 
-            if (_progressActive)
-                RefreshProgress();
+            if (Volatile.Read(ref _readingInput) == 0)
+                ProcessBackgroundInput();
+
+            int tick = Interlocked.Increment(ref _tickCount);
+            if (tick % 10 == 0 && _progressActive)
+            {
+                long now = Environment.TickCount64;
+                if (now - Volatile.Read(ref _lastProgressRefreshMs) >= 400)
+                    RefreshProgress();
+            }
+            else if (tick % 10 == 0 && _busyClock is not null)
+                Paint();
             else if (_size != (Console.WindowWidth, Console.WindowHeight))
                 Paint();
         }
         catch (IOException)
+        {
+        }
+    }
+
+    private static void ProcessBackgroundInput()
+    {
+        if (Console.IsInputRedirected)
+            return;
+
+        try
+        {
+            while (Console.KeyAvailable)
+                TryScroll(Console.ReadKey(true));
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException)
+        {
+        }
+    }
+
+    private static void DrainInput()
+    {
+        if (Console.IsInputRedirected)
+            return;
+
+        try
+        {
+            while (Console.KeyAvailable)
+                Console.ReadKey(true);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException)
         {
         }
     }
@@ -273,27 +375,21 @@ internal static class Screen
                 return;
 
             (int w, int h) = _size = (Console.WindowWidth, Console.WindowHeight);
+            int viewportHeight = ViewportHeight(h);
             Ctl($"\e[?2026h\e[?25l\e[1;{Math.Max(1, h - 1)}r\e[2J\e[H");
-            if (_helpLines is not null)
-            {
-                if (_helpWidth != Width)
-                {
-                    _helpLines = RenderHistoryLines();
-                    _helpWidth = Width;
-                }
 
-                _helpOffset = Math.Min(_helpOffset, Math.Max(0, _helpLines.Count - h + 1));
-                AnsiConsole.Write(Align.Center(new HelpViewport(_helpLines, _helpOffset, Math.Max(1, h - 1), Width),
-                    VerticalAlignment.Middle));
-            }
-            else
+            if (_dirtyLines || _renderedLines is null || _renderedWidth != Width || _view is not null)
             {
-                foreach (IRenderable item in History)
-                    AnsiConsole.Write(Wrap(item));
+                _renderedLines = RenderLines();
+                _renderedWidth = Width;
+                _dirtyLines = false;
             }
 
-            if (_view is not null)
-                AnsiConsole.Write(Wrap(_view()));
+            int maxOffset = MaxOffset(_renderedLines.Count, viewportHeight);
+            _scrollOffset = _autoScroll ? maxOffset : Math.Clamp(_scrollOffset, 0, maxOffset);
+            AnsiConsole.Write(Align.Center(new Viewport(_renderedLines, _scrollOffset, viewportHeight, Width),
+                _helpMode ? VerticalAlignment.Middle : VerticalAlignment.Top));
+
             if (_progressActive)
                 DrawProgress(w, h);
             Bar(w, h);
@@ -301,11 +397,12 @@ internal static class Screen
         }
     }
 
-    private static IReadOnlyList<Segment[]> RenderHistoryLines()
+    private static IReadOnlyList<Segment[]> RenderLines()
     {
         var lines = new List<Segment[]>();
         RenderOptions options = RenderOptions.Create(AnsiConsole.Console, null);
-        foreach (IRenderable item in History)
+
+        void Append(IRenderable item)
         {
             var line = new List<Segment>();
             foreach (Segment segment in Wrap(item).Render(options, Width))
@@ -325,40 +422,56 @@ internal static class Screen
                 lines.Add(line.ToArray());
         }
 
+        foreach (IRenderable item in History)
+            Append(item);
+
+        if (_view is not null)
+            Append(_view());
+
         return lines;
     }
 
-    private static void ScrollHelp(ConsoleKeyInfo key)
+    private static bool TryScroll(ConsoleKeyInfo key)
     {
         lock (Gate)
         {
-            if (_helpLines is null)
-                return;
+            if (_renderedLines is null)
+                return false;
 
-            int page = Math.Max(1, _size.H - 3);
-            int maxOffset = Math.Max(0, _helpLines.Count - _size.H + 1);
-            int next = key.Key switch
+            int viewportHeight = ViewportHeight(_size.H);
+            int page = Math.Max(1, viewportHeight - 2);
+            int halfPage = Math.Max(1, page / 2);
+            int maxOffset = MaxOffset(_renderedLines.Count, viewportHeight);
+            int? target = key.Key switch
             {
-                ConsoleKey.UpArrow or ConsoleKey.K => _helpOffset - 1,
-                ConsoleKey.DownArrow or ConsoleKey.J => _helpOffset + 1,
-                ConsoleKey.PageUp or ConsoleKey.B => _helpOffset - page,
-                ConsoleKey.PageDown or ConsoleKey.Spacebar or ConsoleKey.F => _helpOffset + page,
+                ConsoleKey.UpArrow or ConsoleKey.K => _scrollOffset - 1,
+                ConsoleKey.DownArrow or ConsoleKey.J => _scrollOffset + 1,
+                ConsoleKey.PageUp or ConsoleKey.B => _scrollOffset - page,
+                ConsoleKey.PageDown or ConsoleKey.Spacebar or ConsoleKey.F => _scrollOffset + page,
+                ConsoleKey.U => _scrollOffset - halfPage,
+                ConsoleKey.D => _scrollOffset + halfPage,
                 ConsoleKey.Home => 0,
                 ConsoleKey.End => maxOffset,
                 _ => key.KeyChar switch
                 {
                     'g' => 0,
                     'G' => maxOffset,
-                    _ => _helpOffset
+                    _ => (int?)null
                 }
             };
 
-            next = Math.Clamp(next, 0, maxOffset);
-            if (next != _helpOffset)
+            if (target is null)
+                return false;
+
+            int next = Math.Clamp(target.Value, 0, maxOffset);
+            _autoScroll = !_helpMode && next == maxOffset;
+            if (next != _scrollOffset)
             {
-                _helpOffset = next;
+                _scrollOffset = next;
                 Paint();
             }
+
+            return true;
         }
     }
 
@@ -368,6 +481,11 @@ internal static class Screen
         {
             if (!Active || !_progressActive)
                 return;
+
+            long now = Environment.TickCount64;
+            if (now - _lastProgressRefreshMs < 400)
+                return;
+            _lastProgressRefreshMs = now;
 
             (int w, int h) = (Console.WindowWidth, Console.WindowHeight);
             if (_size != (w, h))
@@ -385,19 +503,31 @@ internal static class Screen
         (Markup content, int width) = _progressView();
         int row = Math.Max(1, h - 2);
         int column = Math.Max(1, (w - width) / 2 + 1);
-        Ctl($"\e7\e[{row};1H\e[2K\e[{row};{column}H");
+        Ctl($"\e[?2026h\e7\e[{row};1H\e[2K\e[{row};{column}H");
         AnsiConsole.Write(content);
-        Ctl("\e8");
+        Ctl("\e8\e[?2026l");
     }
 
     private static void Bar(int w, int h)
     {
-        string left = $" OCR · {State}";
+        string elapsed = _busyClock is { } c ? $" {c.Elapsed:mm\\:ss}" : "";
+        string left = $" OCR · {State}{elapsed}";
         string right = $"{Hint}  {w}×{h} ";
         string text = (left + right.PadLeft(Math.Max(0, w - left.Length))).PadRight(w)[..w];
         Ctl($"\e7\e[{h};1H");
         AnsiConsole.Markup($"[#000000 on {ConsoleHelper.Ember}]{Markup.Escape(text)}[/]");
         Ctl("\e8");
+    }
+
+    private static int ViewportHeight(int windowHeight) =>
+        Math.Max(1, _progressActive ? windowHeight - 3 : windowHeight - 1);
+
+    private static int MaxOffset(int lineCount, int viewportHeight)
+    {
+        int margin = _helpMode && lineCount <= viewportHeight
+            ? 0
+            : Math.Min(BottomMargin, Math.Max(0, viewportHeight - 1));
+        return Math.Max(0, lineCount - viewportHeight + margin);
     }
 
     private static void Ctl(string code) => AnsiConsole.Write(new ControlCode(code));
@@ -436,7 +566,7 @@ internal static class Screen
             if (modeString.Length == 0)
                 throw new IOException("Could not read the terminal input mode.");
 
-            RunStty("-echo");
+            RunStty("-echo", "-echonl");
             return new TerminalInputMode(modeString);
         }
 
@@ -486,7 +616,7 @@ internal static class Screen
         private static extern bool SetConsoleMode(IntPtr consoleHandle, uint mode);
     }
 
-    private sealed class HelpViewport(IReadOnlyList<Segment[]> lines, int offset, int height, int width) : IRenderable
+    private sealed class Viewport(IReadOnlyList<Segment[]> lines, int offset, int height, int width) : IRenderable
     {
         public Measurement Measure(RenderOptions options, int maxWidth) =>
             new(0, Math.Min(width, maxWidth));

@@ -21,20 +21,15 @@ return AppRunner.Execute(() =>
     if (options.Kind == InputKind.Image)
     {
         string tessDataDir = TesseractSetup.GetTessDataPath();
-        string text;
+        string text = ConsoleHelper.Working("Recognizing image text…", () =>
+        {
+            if (ImageProcessor.HasMultipleFrames(options.InputPath))
+                return OcrEngine.RecognizeFile(options.InputPath, tessDataDir, options.Language);
 
-        if (ImageProcessor.HasMultipleFrames(options.InputPath))
-        {
-            // Send animated GIFs and multi-page TIFFs directly to Tesseract so no frames are lost.
-            text = OcrEngine.RecognizeFile(options.InputPath, tessDataDir, options.Language);
-        }
-        else
-        {
-            // Load the image, convert its colors to grayscale, and ask Tesseract to read the text.
             using var image = ImageProcessor.Load(options.InputPath);
             using var grayscaleImage = ImageProcessor.ConvertToGrayscale(image);
-            text = OcrEngine.RecognizeImage(grayscaleImage, tessDataDir, options.Language);
-        }
+            return OcrEngine.RecognizeImage(grayscaleImage, tessDataDir, options.Language);
+        });
 
         // Save the recognized text as <image-name>.txt in the requested output directory.
         ImageOutput.SaveText(options, text);
